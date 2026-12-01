@@ -654,6 +654,391 @@ fn warm_probe_behind_parked_write_latches_no_refusal() {
     }
 }
 
+/// adr 0082 am. 5: a parked fence refusal names its collection's fence token (probe and run path alike); removing the
+/// fenced entry emits exactly that named token without an all-wake; another PG of the same shard is not named.
+#[test]
+fn parked_fence_wake_names_the_released_collection() {
+    use store::obj::Queued;
+    use store::toks::{Toks, tok_fence};
+    let mut r = rig(64, 1);
+    let (a, b) = (c1(), pgc(1, 7));
+    let (o, ob) = (g(b"fenced", 9), g(b"other", 8));
+    let mut t = OTxn::new();
+    t.mkcoll(a).mkcoll(b).write(b, &ob, 0, &[9u8; 4096]);
+    r.st.commit(&t).unwrap();
+    let mut t = OTxn::new();
+    t.write(a, &o, 0, &[0x51; 300 << 10]);
+    assert_eq!(r.st.queue(&t, 1).unwrap(), Queued::Pending(1));
+
+    r.st.cause_begin();
+    assert!(!r.st.warm(&a, &o, 0, 4096).unwrap(), "parked: not ready");
+    assert!(!r.st.warm_rm(&a, &o).unwrap());
+    assert!(!r.st.warm_omap(&a, &o, &[b"k"]).unwrap());
+    assert!(!r.st.warm_data(&a, &o, 0, 4096).unwrap());
+    let mut cause = Toks::<8>::new();
+    r.st.cause_take(&mut cause);
+    assert_eq!(
+        cause.as_slice(),
+        [tok_fence(0, &a)],
+        "a parked fence refusal names its collection"
+    );
+    assert!(
+        !r.st.take_blocked() && !r.st.take_rm_progress(),
+        "a fence probe latched run state"
+    );
+
+    r.st.cause_begin();
+    r.st.set_nonblock_reads(true);
+    let got = r.st.read(&a, &o, 0, 4096);
+    r.st.set_nonblock_reads(false);
+    let mut rcause = Toks::<8>::new();
+    r.st.cause_take(&mut rcause);
+    assert!(
+        matches!(got, Err(ObjError::WouldBlock)),
+        "a run behind the fence is refused: {got:?}"
+    );
+    assert!(
+        rcause.as_slice().contains(&tok_fence(0, &a)),
+        "the visibility wait names its fence"
+    );
+    assert!(r.st.take_blocked(), "a run latches its refusal");
+
+    let (acked, errors) = drive_parked(&mut r.st, 1);
+    assert_eq!((acked, errors.len()), (vec![1], 0));
+    let mut woke = Toks::<32>::new();
+    let mut all = false;
+    assert!(r.st.take_wake_set(&mut woke, &mut all));
+    assert!(!all, "removing a fenced entry wakes all");
+    assert!(
+        woke.as_slice().contains(&tok_fence(0, &a)),
+        "the released fence was not named"
+    );
+    assert!(
+        !woke.as_slice().contains(&tok_fence(0, &b)),
+        "another PG of the shard matched the wake"
+    );
+}
+
+/// adr 0082 am. 5: a builder re-names its parked entry at first build, and a renamed entry that re-queues (a
+/// preparation yield) must not lose the fences it advertised under its earlier names: the aliases survive the
+/// re-queue, and the eventual successful removal emits a token for every name the entry ever advertised,
+/// without an all-wake.
+#[test]
+fn parked_fence_renamed_head_wakes_the_aliases_it_advertised() {
+    use store::obj::Queued;
+    use store::toks::{Toks, tok_fence};
+    let mut r = rig(64, 1);
+    let (a, b) = (c1(), pgc(1, 7));
+    let (ob, gate) = (g(b"renamed", 3), g(b"gate", 9));
+    let mut t = OTxn::new();
+    t.mkcoll(a).mkcoll(b);
+    r.st.commit(&t).unwrap();
+    let mut t = OTxn::new();
+    t.comp = Some(cspec(Alg::Lz4));
+    let seed = cdata(64 << 10, 1);
+    t.write(b, &ob, 0, &seed);
+    r.st.commit(&t).unwrap();
+    r.st.set_prep_allowance(Some(std::time::Duration::ZERO));
+    assert_eq!(
+        r.st.queue_builder(
+            &[a],
+            77,
+            Box::new(BudgetInput {
+                cid: b,
+                oid: ob.clone(),
+                bytes: bytes::Bytes::from(cdata(4 << 20, 8)),
+                builds: Default::default(),
+            }),
+            false,
+        )
+        .unwrap(),
+        Queued::Pending(77)
+    );
+
+    // parked under the coarse name: the refusal names that collection's fence
+    r.st.cause_begin();
+    assert!(
+        !r.st.warm(&a, &gate, 0, 4096).unwrap(),
+        "parked under the coarse name"
+    );
+    let mut c0 = Toks::<8>::new();
+    r.st.cause_take(&mut c0);
+    assert_eq!(
+        c0.as_slice(),
+        [tok_fence(0, &a)],
+        "the coarse refusal names its fence"
+    );
+
+    // first try: the build re-names the entry, the preparation yields and it re-queues: a re-poll schedule,
+    // not a probe wake (adr 0093, adr 0082 am. 5)
+    let mut acked = Vec::new();
+    r.st.poll(&mut acked).unwrap();
+    assert!(acked.is_empty());
+    assert!(
+        r.st.shard_queued(&a).unwrap(),
+        "the renamed entry is still parked"
+    );
+    assert!(r.st.take_prep_yield(), "the CPU slice schedules a re-poll");
+    assert!(!r.st.take_prep_yield(), "the schedule is consumed");
+    let mut woke = Toks::<32>::new();
+    let mut all = false;
+    assert!(
+        !r.st.take_wake_set(&mut woke, &mut all) && !r.st.take_wake(),
+        "the CPU slice produced a probe wake"
+    );
+
+    // the index moved to the built name; probes of the coarse collection are no longer fenced
+    r.st.cause_begin();
+    assert!(!r.st.warm(&b, &ob, 0, 4096).unwrap());
+    let mut cb = Toks::<8>::new();
+    r.st.cause_take(&mut cb);
+    assert_eq!(
+        cb.as_slice(),
+        [tok_fence(0, &b)],
+        "the re-named entry fences its built name"
+    );
+    assert!(
+        r.st.warm(&a, &gate, 0, 4096).unwrap(),
+        "the coarse name no longer fences"
+    );
+
+    // the removal's wake batch names alias and current fence, and does not wake all; the txn completes
+    r.st.set_prep_allowance(None);
+    let (fa, fb) = (tok_fence(0, &a), tok_fence(0, &b));
+    let (mut named, mut unnamed) = (false, false);
+    let (mut errors, mut done) = (Vec::new(), false);
+    for _ in 0..100_000 {
+        let polled = r.st.poll(&mut acked);
+        let was = errors.len();
+        r.st.take_queue_errors(&mut errors);
+        assert!(
+            errors[was..].is_empty() && polled.is_ok(),
+            "the renamed entry failed: {polled:?} {errors:?}",
+        );
+        r.st.take_prep_yield();
+        let mut w = Toks::<32>::new();
+        let mut a_ = false;
+        if r.st.take_wake_set(&mut w, &mut a_)
+            && w.as_slice().contains(&fa)
+            && w.as_slice().contains(&fb)
+        {
+            (named, unnamed) = (true, a_);
+        }
+        if acked.contains(&77) {
+            done = true;
+            break;
+        }
+        r.st.idle();
+    }
+    assert!(done, "parked entry never applied: {}", r.st.diag());
+    assert_eq!(errors.len(), 0);
+    assert!(named, "the removal never emitted both fences");
+    assert!(!unnamed, "a fenced removal after a re-name wakes all");
+}
+
+/// adr 0093 / adr 0082 am. 5: a queue head's preparation CPU slice schedules an explicit re-poll
+/// (`take_prep_yield`) and produces no probe wake at all: neither `take_wake` nor a `take_wake_set` batch, named
+/// or all.
+#[test]
+fn prep_slice_yield_schedules_repoll_not_a_probe_wake() {
+    use store::obj::Queued;
+    use store::toks::Toks;
+    let mut r = rig(64, 1);
+    let c = c1();
+    let mut t = OTxn::new();
+    t.mkcoll(c);
+    r.st.commit(&t).unwrap();
+    r.st.set_prep_allowance(Some(std::time::Duration::ZERO));
+    let big = vec![0x5u8; 4 << 20];
+    let mut t = OTxn::new();
+    t.write(c, &g(b"sliced", 4), 0, &big);
+    assert_eq!(r.st.queue(&t, 5).unwrap(), Queued::Pending(5));
+    let mut acked = Vec::new();
+    r.st.poll(&mut acked).unwrap();
+    assert!(acked.is_empty());
+    assert!(
+        r.st.shard_queued(&c).unwrap(),
+        "the sliced head stays parked"
+    );
+    assert!(
+        r.st.take_prep_yield(),
+        "the CPU slice must request another poll"
+    );
+    assert!(!r.st.take_prep_yield(), "the re-poll request is consumed");
+    let mut woke = Toks::<32>::new();
+    let mut all = false;
+    assert!(
+        !r.st.take_wake_set(&mut woke, &mut all) && !r.st.take_wake(),
+        "a preparation yield woke a probe (all={all}, toks {:?})",
+        woke.as_slice()
+    );
+    assert_eq!(r.st.prep_yields, 1);
+}
+
+/// adr 0093: the sliced FIFO head is retried by the store's own re-poll, not by a wake: draining two large writes
+/// completes while every wake batch (and every re-poll request) is consumed on each iteration, in strict FIFO ack
+/// order.
+#[test]
+fn yielded_fifo_head_drains_while_wakes_are_consumed() {
+    use store::obj::Queued;
+    use store::toks::Toks;
+    let mut r = rig(64, 1);
+    let c = c1();
+    let mut t = OTxn::new();
+    t.mkcoll(c);
+    r.st.commit(&t).unwrap();
+    r.st.set_prep_allowance(Some(std::time::Duration::ZERO));
+    let big = vec![0x6u8; 1 << 20];
+    let mut t = OTxn::new();
+    t.write(c, &g(b"first", 1), 0, &big);
+    assert_eq!(r.st.queue(&t, 5).unwrap(), Queued::Pending(5));
+    let big = vec![0x7u8; 1 << 20];
+    let mut t = OTxn::new();
+    t.write(c, &g(b"second", 2), 0, &big);
+    assert_eq!(r.st.queue(&t, 6).unwrap(), Queued::Pending(6));
+    let (mut acked, mut errors) = (Vec::new(), Vec::new());
+    for _ in 0..100_000 {
+        let polled = r.st.poll(&mut acked);
+        let was = errors.len();
+        r.st.take_queue_errors(&mut errors);
+        if let Err(e) = polled {
+            assert!(
+                errors[was..].iter().any(|(_, err)| err == &e),
+                "unreported queue error {e:?}"
+            );
+        }
+        r.st.take_prep_yield();
+        let mut w = Toks::<32>::new();
+        let mut a_ = false;
+        r.st.take_wake_set(&mut w, &mut a_);
+        if acked.len() + errors.len() == 2 {
+            break;
+        }
+        r.st.idle();
+    }
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(acked, vec![5, 6], "strict FIFO order, woken by nothing");
+    assert!(r.st.prep_yields > 1, "the sliced heads never yielded");
+}
+
+/// adr 0082 am. 5: the device-error bulk drain removes the entries that are still parked when the failed IO of an
+/// earlier submission completes, and wakes every fence each of them advertised: the head submits and its WAL write
+/// fails; the tail re-names and re-queues behind it in the same poll; the next poll's pump failure drains the tail.
+/// Its alias/current tokens appear in a wake batch while the tail was never submitted and never acked (the head's
+/// own fences named in an earlier, ordinary-submit batch).
+#[test]
+fn parked_fence_bulk_drain_wakes_the_aliases_too() {
+    use store::obj::Queued;
+    use store::toks::{Toks, tok_fence};
+    let mut r = rig(64, 1);
+    let (a, b, c, d) = (c1(), pgc(1, 7), pgc(1, 8), pgc(1, 9));
+    let (ob, od, gate) = (g(b"head-b", 3), g(b"tail-d", 4), g(b"gate", 9));
+    let mut t = OTxn::new();
+    t.mkcoll(a).mkcoll(b).mkcoll(c).mkcoll(d);
+    r.st.commit(&t).unwrap();
+    let seed = cdata(64 << 10, 1);
+    let mut t = OTxn::new();
+    t.comp = Some(cspec(Alg::Lz4));
+    t.write(b, &ob, 0, &seed);
+    t.write(d, &od, 0, &seed);
+    r.st.commit(&t).unwrap();
+    r.st.set_prep_allowance(Some(std::time::Duration::ZERO));
+    assert_eq!(
+        r.st.queue_builder(
+            &[a],
+            80,
+            Box::new(BudgetInput {
+                cid: b,
+                oid: ob.clone(),
+                bytes: bytes::Bytes::from(cdata(4 << 20, 8)),
+                builds: Default::default(),
+            }),
+            false,
+        )
+        .unwrap(),
+        Queued::Pending(80)
+    );
+    assert_eq!(
+        r.st.queue_builder(
+            &[c],
+            81,
+            Box::new(BudgetInput {
+                cid: d,
+                oid: od.clone(),
+                bytes: bytes::Bytes::from(cdata(4 << 20, 8)),
+                builds: Default::default(),
+            }),
+            false,
+        )
+        .unwrap(),
+        Queued::Pending(81)
+    );
+    // head: builds to `b`, yields after one quantum and re-queues under its alias `a` (re-poll, no probe wake)
+    let mut acked = Vec::new();
+    r.st.poll(&mut acked).unwrap();
+    assert!(acked.is_empty());
+    assert!(r.st.shard_queued(&a).unwrap(), "the head is still parked");
+    assert!(r.st.take_prep_yield(), "the CPU slice schedules a re-poll");
+    let mut woke = Toks::<32>::new();
+    let mut all = false;
+    assert!(
+        !r.st.take_wake_set(&mut woke, &mut all),
+        "the CPU slice woke a probe"
+    );
+
+    // the tail is parked under its coarse name: the probe registers that fence before any re-name
+    r.st.cause_begin();
+    assert!(!r.st.warm(&c, &gate, 0, 4096).unwrap());
+    let mut c0 = Toks::<8>::new();
+    r.st.cause_take(&mut c0);
+    assert_eq!(
+        c0.as_slice(),
+        [tok_fence(0, &c)],
+        "the coarse refusal names its fence"
+    );
+
+    // every device write fails now; the head completes its staged preparation and submits, the tail re-names and
+    // re-queues in that same poll, and the head's failed WAL write drains the tail on the next pump
+    r.disk.fail_writes(0, u64::MAX / 2);
+    r.st.set_prep_allowance(None);
+    let (fc, fd) = (tok_fence(0, &c), tok_fence(0, &d));
+    let (mut drained, mut failed) = (false, false);
+    let mut errors = Vec::new();
+    for _ in 0..100_000 {
+        let polled = r.st.poll(&mut acked);
+        r.st.take_queue_errors(&mut errors);
+        failed =
+            matches!(polled, Err(_)) || errors.iter().any(|(t, _)| *t == 81) || !acked.is_empty();
+        r.st.take_prep_yield();
+        let mut w = Toks::<32>::new();
+        let mut a_ = false;
+        if r.st.take_wake_set(&mut w, &mut a_)
+            && w.as_slice().contains(&fc)
+            && w.as_slice().contains(&fd)
+        {
+            drained = true;
+        }
+        if failed {
+            break;
+        }
+        r.st.idle();
+    }
+    assert!(
+        failed,
+        "the parked tail never met the device error: {}",
+        r.st.diag()
+    );
+    assert!(
+        drained,
+        "the bulk drain lost the tail's alias/current fences"
+    );
+    assert_eq!(r.st.queued_count(), 0, "the drain left the tail parked");
+    assert!(
+        !acked.contains(&81),
+        "the bulk-drained entry never went through submit/ack"
+    );
+}
+
 #[test]
 fn parked_shard_does_not_delay_another_shards_write() {
     let mut r = parked_write_fixture();

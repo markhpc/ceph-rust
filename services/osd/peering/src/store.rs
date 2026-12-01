@@ -748,6 +748,13 @@ pub trait PgStoreOps {
     fn take_wake(&mut self) -> bool {
         false
     }
+    /// A queued preparation ended its CPU slice and re-queued the FIFO head (adr 0093, adr 0082 am. 5): the core
+    /// must poll again soon, but the yield woke no gated op (no repops, no PG wake, no `pg_post`; a first-build
+    /// re-name holds earlier waiters on the entry's aliases until its removal, adr 0082 am. 5). Default: no
+    /// sliced preparation.
+    fn take_prep_yield(&mut self) -> bool {
+        false
+    }
     /// Elastic pool (adr 0021 am. 53): messages this store wants delivered to other cores (requests to the pool owner core,
     /// answers to the cores of the borrowing shards). Appended in emission order. Default: none.
     fn pool_take(&self, _out: &mut Vec<PoolMsg>) {}

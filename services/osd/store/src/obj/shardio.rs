@@ -2055,7 +2055,8 @@ impl<D: BlockDev> ShardStore<D> {
             .is_some_and(|&l| l > self.sh.durable_lsn())
     }
 
-    /// Start collecting what a probe waits on (adr 0043 am. 9): tree pages it misses and prefetch runs in flight.
+    /// Start collecting what a probe waits on (adr 0043 am. 9): tree pages it misses, prefetch runs in flight and
+    /// parked collection fences (adr 0082 am. 5).
     pub(crate) fn cause_begin(&mut self) {
         #[cfg(feature = "splinterdb")]
         {
@@ -2079,6 +2080,14 @@ impl<D: BlockDev> ShardStore<D> {
     fn cause_pf(&self, key: u64) {
         let mut c = self.clog.get();
         c.push(crate::toks::tok_pf(self.idx as usize, key));
+        self.clog.set(c);
+    }
+
+    /// The current probe is fenced by a parked FIFO entry (adr 0082 am. 5): it waits for the named fence token of
+    /// its collection, which the removal of a parked entry that names it emits.
+    pub(crate) fn cause_fence(&self, t: u64) {
+        let mut c = self.clog.get();
+        c.push(t);
         self.clog.set(c);
     }
 

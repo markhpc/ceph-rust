@@ -1127,9 +1127,9 @@ impl Engine {
     }
 
     /// [`Self::cold`] for a gated op, remembering what it waits for (adr 0043 am. 9): the store's tree pages / prefetch
-    /// runs, or (EC) the client read that covers it or the write of the object in flight (the token `Env::ec_wait`
-    /// named; the PG's EC wake carries it when that ends). Anything else (admission, parked txn, nothing logged) leaves
-    /// the op unnamed = probed on every wake.
+    /// runs and parked-FIFO fences (adr 0082 am. 5), or (EC) the client read that covers it or the write of the object
+    /// in flight (the token `Env::ec_wait` named; the PG's EC wake carries it when that ends). Anything else
+    /// (admission, nothing logged) leaves the op unnamed = probed on every wake.
     fn probe<E: Env>(env: &mut E, waits: &mut Waits, req: &ClientReq, head: &Hobject) -> Cold {
         env.ov_cause_begin();
         let why = Self::cold_why(env, req, head);
@@ -1188,12 +1188,15 @@ impl Engine {
         // everything else runs (a slow op never holds ops of other objects). Bounded probe count per call.
         // `log_cold`: a write of this scan found the PG log head not ready (`Cold::Log`, adr 0082 am. 4). Every later
         // write appends to the same head and is refused the same way (pgmeta loads, this PG's parked txn and admission
-        // change in the store poll; a FIFO drain inside the scan wakes the PG again), so they stay unprobed and unnamed
-        // (probed on the next wake), outside the probe bound: one log probe per scan, not one per gated write.
+        // change in the store poll; a FIFO drain inside the scan wakes the PG again), so they stay unprobed outside the
+        // probe bound: one log probe per scan, not one per gated write. They inherit the log head's named cause (the
+        // engine is per PG, the wait is one fence / pgmeta set, adr 0082 am. 6); an unnamed one (admission) keeps them
+        // unnamed, probed on the next wake.
         let start = self.retry_from.take().unwrap_or(0).min(self.gate.len());
         let wrap = std::mem::take(&mut self.retry_wrap) || (start > 0 && wake.any());
         let mut next = None;
         let (mut i, mut probed, mut log_cold) = (0, 0, false);
+        let mut log_cause: Option<Cause> = None;
         self.ahead.clear();
         while i < self.gate.len() && env.is_active() && env.is_readable() {
             let r = &self.gate[i];
@@ -1231,7 +1234,11 @@ impl Engine {
             let write = r.op.ops.iter().any(|o| o.op & code::MODE_WR != 0);
             let direct = named == Some(true) && !env.ec_pool() && !write;
             if log_cold && write && !blocked && !waiting {
-                self.waits.remove(&(r.conn, r.tid));
+                let key = (r.conn, r.tid);
+                match log_cause {
+                    Some(c) => self.waits.insert(key, c),
+                    None => self.waits.remove(&key),
+                }
                 self.c.wake_skips += 1;
                 self.ahead.add(r);
                 i += 1;
@@ -1269,7 +1276,10 @@ impl Engine {
                 !direct && {
                     self.c.wake_probes += 1;
                     let why = Self::probe(env, &mut self.waits, r, &head_of(&r.op));
-                    log_cold |= why == Cold::Log;
+                    if why == Cold::Log {
+                        log_cold = true;
+                        log_cause = log_cause.or(self.waits.get(&(r.conn, r.tid)).copied());
+                    }
                     why != Cold::Ready
                 }
             } {

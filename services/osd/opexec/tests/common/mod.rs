@@ -106,6 +106,9 @@ pub struct TPg {
     pub quiet_cache: bool,
     /// `Env::warm_log` answers false this many more times (cold PG log head leaf).
     pub cold_log: std::cell::Cell<u32>,
+    /// A cold `Env::warm_log` names this wake token as the log head's cause (adr 0082 am. 5: the parked FIFO fence);
+    /// 0 = the refusal names nothing (cause unknown, like an admission-only wait).
+    pub log_cause: std::cell::Cell<u64>,
     pub admission_paused: bool,
     pub cold_data: std::cell::Cell<u32>,
     pub probes: std::cell::RefCell<Vec<(u64, u64)>>,
@@ -258,6 +261,7 @@ impl TPg {
             warm_calls: Default::default(),
             quiet_cache: false,
             cold_log: Default::default(),
+            log_cause: Default::default(),
             admission_paused: false,
             cold_data: Default::default(),
             probes: Default::default(),
@@ -617,7 +621,15 @@ impl Env for TPg {
     fn warm_log(&self) -> bool {
         let n = self.cold_log.get();
         self.cold_log.set(n.saturating_sub(1));
-        n == 0
+        if n != 0 {
+            let t = self.log_cause.get();
+            if t != 0 {
+                self.clog.borrow_mut().push(t);
+            }
+            false
+        } else {
+            true
+        }
     }
     fn warm(&self, head: &Hobject, off: u64, _len: u64) -> bool {
         self.warm_calls.borrow_mut().push(head.oid.to_vec());

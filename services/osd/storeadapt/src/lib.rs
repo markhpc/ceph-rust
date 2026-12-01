@@ -1718,6 +1718,10 @@ impl<D: BlockDev, C: Clock> PgStoreOps for StoreAdapter<D, C> {
         self.st.borrow_mut().take_wake()
     }
 
+    fn take_prep_yield(&mut self) -> bool {
+        self.st.borrow_mut().take_prep_yield()
+    }
+
     #[cfg(feature = "elastic")]
     fn pool_take(&self, out: &mut Vec<peering::PoolMsg>) {
         use peering::PoolMsg as P;

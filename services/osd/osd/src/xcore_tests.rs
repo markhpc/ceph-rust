@@ -10511,3 +10511,66 @@ fn local_reads_bound_listing_work_without_an_inbox() {
     );
     share.ran();
 }
+
+/// adr 0093, adr 0082 am. 5: a parked queue head whose preparation ends its CPU slice schedules an explicit
+/// re-poll and emits no probe wake: `poll_store` keeps the core spinning while the slices run,
+/// the PG wake set is untouched by a yield-only poll, and the write still drains in order once re-polled.
+#[test]
+fn a_parked_prep_yield_keeps_the_core_polling_without_waking_gates() {
+    use denc::types::{CollT, Ghobject, Hobject, ShardId, SnapId};
+    use store::obj::{OTxn, Queued};
+    let mut mc = Mc::new(2);
+    let t = mc.t;
+    let big = vec![9u8; 4 << 20];
+    let oid = Ghobject::new(
+        Hobject::new(b"yield-only", SnapId::NOSNAP, 7, 1, b""),
+        Ghobject::NO_GEN,
+        ShardId::NO_SHARD,
+    );
+    mc.osds[0].pg.store.with_store(|s| {
+        s.set_prep_allowance(Some(Duration::ZERO));
+        let mut tx = OTxn::new();
+        tx.write(CollT::Meta, &oid, 0, &big);
+        assert!(
+            matches!(s.queue(&tx, 4242), Ok(Queued::Pending(4242))),
+            "the 4 MiB write must park"
+        );
+    });
+    let (wake_any0, wake_n0) = (mc.osds[0].pg.wake.any(), mc.osds[0].pg.wake.tokens().len());
+    // first poll: one preparation quantum, a re-queued head, nothing else: progress must come from the
+    // re-poll request alone, with no probe wake merged into the PG wake set
+    assert!(
+        mc.osds[0].poll_store_inner(t),
+        "a CPU-sliced parked head must keep the core polling"
+    );
+    assert_eq!(
+        (mc.osds[0].pg.wake.any(), mc.osds[0].pg.wake.tokens().len()),
+        (wake_any0, wake_n0),
+        "a preparation yield changed the PG wake set"
+    );
+    // the sliced head drains on its re-polls alone (wake sets consumed, none needed to advance it)
+    let mut spins = 0;
+    while {
+        mc.osds[0].pg.store.with_store(|s| s.idle());
+        mc.osds[0].poll_store_inner(t)
+    } {
+        spins += 1;
+        assert!(spins < 2000, "the store never quieted");
+    }
+    assert!(
+        spins > 1,
+        "a 4 MiB sliced preparation must span several polls"
+    );
+    assert_eq!(
+        mc.osds[0]
+            .pg
+            .store
+            .with_store(|s| s.read(&CollT::Meta, &oid, 0, big.len() as u64)),
+        Ok(big),
+        "the yielded parked write did not apply whole"
+    );
+    assert!(
+        mc.osds[0].pg.store.with_store(|s| s.prep_yields) > 1,
+        "the preparation never CPU-sliced"
+    );
+}

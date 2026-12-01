@@ -1187,3 +1187,50 @@ fn a_cold_log_head_costs_one_probe_per_scan() {
     assert_eq!(replied(&settle(&mut pg, &mut eng)).len(), 200);
     assert!(!eng.has_parked());
 }
+
+/// adr 0082 am. 6: with a named cold-log cause (the parked FIFO fence of am. 5), the writes a scan skips inherit it,
+/// so every gated op names its wait and a wake batch that names none of them skips the whole gate (no scan steps, no
+/// probe) instead of costing one log probe and a gate walk per wake; the wake that names the fence restores progress.
+#[test]
+fn unrelated_wakes_skip_a_gate_whose_writes_inherit_the_fence_cause() {
+    const FENCE: u64 = 0xf000_0000_0000_0001;
+    let mut pg = TPg::new();
+    pg.log_cause.set(FENCE);
+    let mut eng = engine(&pg);
+    pg.cold_log.set(u32::MAX);
+    let log_probes = |pg: &TPg| u32::MAX - pg.cold_log.get();
+    for i in 0..200u64 {
+        eng.on_op(&mut pg, req(i + 1, &format!("o{i}")));
+    }
+    assert!(replied(&settle(&mut pg, &mut eng)).is_empty());
+    assert_eq!(eng.parked_len(), 200);
+
+    // another PG's fence releases: this gate names the wait for every op, the whole gate skips
+    let (s0, p0, k0, l0) = (
+        eng.c.gate_scan_steps,
+        eng.c.wake_probes,
+        eng.c.wake_skips,
+        log_probes(&pg),
+    );
+    eng.retry_woken(&mut pg, &ws(&[FENCE + 1]));
+    assert_eq!(
+        (
+            eng.c.gate_scan_steps - s0,
+            eng.c.wake_probes - p0,
+            log_probes(&pg) - l0
+        ),
+        (0, 0, 0),
+        "a wake naming no cause must scan and probe nothing"
+    );
+    assert_eq!(
+        eng.c.wake_skips - k0,
+        200,
+        "the whole-gate skip counts the gate"
+    );
+
+    // this PG's fence releases and its log head turns warm: the matching wake probes and every write runs
+    pg.cold_log.set(0);
+    eng.retry_woken(&mut pg, &ws(&[FENCE]));
+    assert_eq!(replied(&settle(&mut pg, &mut eng)).len(), 200);
+    assert!(!eng.has_parked());
+}

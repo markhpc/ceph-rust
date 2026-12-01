@@ -16,6 +16,7 @@ parks counter
 barriers counter
 barrier_ns counter
 park_probes counter
+prep_yields counter
 lookahead_loads counter
 scan_loads counter
 run_puts counter

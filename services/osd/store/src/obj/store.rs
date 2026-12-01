@@ -98,6 +98,9 @@ struct Parked<D: BlockDev, C: Clock> {
     /// The objects themselves (lookahead, adr 0021 am. 44).
     oids: Vec<(CollT, Ghobject)>,
     colls: Vec<CollT>,
+    /// Collections this entry named while it was indexed (adr 0082 am. 5): a re-build renames the entry, but probes
+    /// refused under the old names wait for those fences; the removal of the entry emits every one of them.
+    aliases: Vec<CollT>,
     bytes: usize,
     tried: Option<(u64, u64, u64)>,
     deadline: u64,
@@ -143,6 +146,11 @@ fn txn_entries(t: &OTxn) -> u64 {
 
 impl<D: BlockDev, C: Clock> Parked<D, C> {
     fn names(&mut self, t: &OTxn) {
+        for c in self.colls.iter().chain(self.objects.iter().map(|(c, _)| c)) {
+            if !self.aliases.contains(c) {
+                self.aliases.push(*c);
+            }
+        }
         self.objects.clear();
         self.colls.clear();
         self.oids.clear();
@@ -168,7 +176,7 @@ struct CollIdx {
 
 /// Shard FIFO of parked txns with an index of the names they write (adr 0021 am. 44): `parked_on` is O(1) instead of a
 /// scan of every parked txn. The index changes only on push / pop (the names of a popped entry may change before it is
-/// pushed back).
+/// pushed back; the names it gave up stay on the entry as `Parked::aliases`, which its fence wake emits, adr 0082 am. 5).
 struct ParkQ<D: BlockDev, C: Clock> {
     q: VecDeque<Parked<D, C>>,
     idx: std::collections::HashMap<CollT, CollIdx>,
@@ -515,7 +523,8 @@ pub struct Store<D: BlockDev, C: Clock> {
     is_active: Vec<bool>,
     next_sweep: u64,
     woke: bool,
-    /// Specific wakes (page loads, prefetch runs) not yet taken by [`Store::take_wake_set`]; `wtoks.overflowed()` = unknown.
+    /// Specific wakes (page loads, prefetch runs, parked collection fences, adr 0082 am. 5) not yet taken by
+    /// [`Store::take_wake_set`]; `wtoks.overflowed()` = unknown.
     wtoks: crate::toks::Toks<32>,
     /// Read-only calls (`stage`) run non-blocking: a tree miss submits the page read and fails with `WouldBlock`
     /// ([`Store::set_nonblock_reads`]).
@@ -527,6 +536,11 @@ pub struct Store<D: BlockDev, C: Clock> {
     lease_cur: u64,
     /// A read hit `WouldBlock` since [`Store::take_blocked`] last looked.
     blocked: bool,
+    /// A queue head's preparation ended its CPU slice and re-queued (adr 0093): the driver must poll again soon.
+    /// This is re-poll scheduling, not a probe wake: no FIFO removal or terminal visibility event occurred and
+    /// `take_wake_set` stays clean (adr 0082 am. 5); probes gated under names the first build may have replaced
+    /// keep waiting on the entry's aliases until its eventual removal emits them.
+    prep_yield: bool,
     parked: Vec<ParkQ<D, C>>,
     parked_bytes: Vec<usize>,
     queue_count: usize,
@@ -540,6 +554,8 @@ pub struct Store<D: BlockDev, C: Clock> {
     /// Txns parked in a shard FIFO (lifetime), and `parked_on` probes that had to scan a non-empty FIFO (adr 0021 am. 43).
     pub parks: u64,
     pub park_probes: u64,
+    /// Queue head preparations that ended their CPU slice and re-queued (adr 0093): `take_prep_yield` scheduling.
+    pub prep_yields: u64,
     /// Blocking queue barriers that found parked txns (`Store::drain_queued`) and the time they held the core.
     pub barriers: u64,
     pub barrier_ns: u64,
@@ -924,6 +940,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             lease_next: 0,
             lease_cur: 0,
             blocked: false,
+            prep_yield: false,
             parked: (0..mounted).map(|_| ParkQ::new()).collect(),
             parked_bytes: vec![0; mounted],
             queue_count: 128,
@@ -936,6 +953,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             barriers: 0,
             barrier_ns: 0,
             park_probes: 0,
+            prep_yields: 0,
             lookahead_loads: 0,
             visibility_key: Vec::with_capacity(256),
             #[cfg(feature = "elastic")]
@@ -1243,6 +1261,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             objects: Vec::new(),
             oids: Vec::new(),
             colls: Vec::new(),
+            aliases: Vec::new(),
             bytes,
             tried: if self.parked[si].is_empty() && !large {
                 Some(self.queue_progress(si))
@@ -1405,6 +1424,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             objects: Vec::new(),
             oids: Vec::new(),
             colls: colls.to_vec(),
+            aliases: Vec::new(),
             bytes,
             tried,
             deadline,
@@ -1721,7 +1741,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// gets the error; nothing of it was applied.
     fn fail_stuck(&mut self, si: usize, p: Parked<D, C>) -> ObjError {
         self.drop_preparation(si, p.token);
-        if let Some(ready) = p.ready {
+        if let Some(ready) = &p.ready {
             self.unreserve(si, &ready.txn);
         }
         for namespace in [STAGE_SESSION, BUILD_SESSION] {
@@ -1732,6 +1752,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             s.restore_session(old);
         }
         self.parked_bytes[si] -= p.bytes;
+        self.wake_parked(si, &p);
         eprintln!(
             "WARNING TIMEOUT store parked transaction exceeded {}s (shard {si}, token {}, {} bytes, {} blocked tries, \
              last at {}:{})",
@@ -1744,8 +1765,27 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         );
         let e = ObjError::Eio("parked transaction timed out".into());
         self.queue_errors.push((p.token, e.clone()));
-        self.woke = true;
         e
+    }
+
+    /// The fence of a removed parked FIFO entry (adr 0082 am. 5): one token per distinct collection the entry names
+    /// now, plus its `aliases` (collections it named under an earlier park, e.g. coarse PG/temp names before a builder
+    /// re-named it: probes refused under those names wait for them), so a gated probe of another collection of this
+    /// shard keeps waiting. An entry no probe could name cannot be named by any cause; an overflowed wake set degrades
+    /// `take_wake_set` to all-wake. Both fall back to waking every probe.
+    fn wake_parked(&mut self, si: usize, p: &Parked<D, C>) {
+        if p.colls.is_empty() && p.objects.is_empty() && p.aliases.is_empty() {
+            self.woke = true;
+            return;
+        }
+        for c in p
+            .colls
+            .iter()
+            .chain(p.objects.iter().map(|(c, _)| c))
+            .chain(p.aliases.iter())
+        {
+            self.wtoks.push(crate::toks::tok_fence(si, c));
+        }
     }
 
     /// Parked-txn lookahead (adr 0021 am. 44): submit the page loads of the objects (`Stage::warm`) of the txns behind the FIFO head (once each).
@@ -1925,7 +1965,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                                 }
                                 self.shards[si].acked.push(p.token);
                                 self.parked_bytes[si] -= p.bytes;
-                                self.woke = true;
+                                self.wake_parked(si, &p);
                                 continue;
                             }
                             Err(e) => {
@@ -1975,7 +2015,11 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 Err(e) => Err(e),
             };
             p.tried = if self.prep_yielded[si] {
-                self.woke = true;
+                // the CPU slice re-queued the head: schedule another poll (adr 0093) without emitting a probe
+                // wake (adr 0082 am. 5): nothing was removed and no visibility changed; a first-build re-name
+                // moves the index, and older-name waiters stay held by the entry's aliases until its removal
+                self.prep_yield = true;
+                self.prep_yields += 1;
                 None
             } else {
                 Some(self.queue_progress(si))
@@ -2021,7 +2065,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                     }
                     self.queue_errors.push((p.token, e.clone()));
                     self.parked_bytes[si] -= p.bytes;
-                    self.woke = true;
+                    self.wake_parked(si, &p);
                     // Report before applying another queued txn. A caller can poll again to continue;
                     // the PG adapter fail-stops, preserving its already-logged in-memory prefix (ADR 0066).
                     return Err(e);
@@ -2029,7 +2073,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 Ok(()) => {}
             }
             self.parked_bytes[si] -= p.bytes;
-            self.woke = true;
+            self.wake_parked(si, &p);
         }
         Ok(())
     }
@@ -2863,11 +2907,14 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
                 res = res.and(Err(e.clone()));
                 while let Some(p) = self.parked[si].pop_front() {
                     self.drop_preparation(si, p.token);
-                    if let Some(ready) = p.ready {
+                    if let Some(ready) = &p.ready {
                         self.unreserve(si, &ready.txn);
                     }
                     self.parked_bytes[si] -= p.bytes;
                     self.queue_errors.push((p.token, e.clone()));
+                    // every removal wakes its fences (adr 0082 am. 5): probes gated under names this entry
+                    // advertised must re-probe (they now see the failing shard / reported errors)
+                    self.wake_parked(si, &p);
                 }
                 self.active[keep] = si;
                 keep += 1;
@@ -3213,6 +3260,7 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             ("barriers", false, self.barriers),
             ("barrier_ns", false, self.barrier_ns),
             ("park_probes", false, self.park_probes),
+            ("prep_yields", false, self.prep_yields),
             ("lookahead_loads", false, self.lookahead_loads),
             // listings on the PG core (adr 0021 S5, S8): leaves read scan-resistant, passes continued from a scan memo,
             // passes ended by the CPU slice
@@ -4037,7 +4085,8 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
 
     // ------------------------------------------------------------------ reads
 
-    /// Does a queued (parked) txn of the shard name `cid` / `oid` (not visible yet)? Pure check: no run flag.
+    /// Does a queued (parked) txn of the shard name `cid` / `oid` (not visible yet)? Pure check: no run flag; a hit
+    /// names the collection fence as the probe's cause (adr 0082 am. 5).
     fn parked_on(&mut self, cid: &CollT, oid: Option<&Ghobject>) -> Result<bool> {
         let si = self.local(self.shard_of(cid))?;
         if self.preparing.as_ref().is_some_and(|p| p.si == si) || self.parked[si].is_empty() {
@@ -4067,6 +4116,11 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
             }),
             "park index out of step"
         );
+        if hit {
+            // name the refusal (adr 0082 am. 5): the probe waits for the fence token of `cid`, which `wake_parked`
+            // emits when a parked entry naming it leaves the FIFO; it never latches a run flag
+            self.shards[si].cause_fence(crate::toks::tok_fence(si, cid));
+        }
         Ok(hit)
     }
 
@@ -4297,8 +4351,9 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// ready (the real op reports them). Never waits (thread-per-core, adr 0006).
     pub fn warm(&mut self, cid: &CollT, oid: &Ghobject, off: u64, len: u64) -> Result<bool> {
         if self.parked_on(cid, Some(oid))? {
-            // the parked txn's submit wakes (`take_wake`); a probe never latches `blocked` (a later run would read
-            // it as its own refusal and wait for a wake that never comes, adr 0043 am. 8)
+            // the parked entry's removal wakes its named fence token (`take_wake_set`, adr 0082 am. 5); a probe
+            // never latches `blocked` (a later run would read it as its own refusal and wait for a wake that never
+            // comes, adr 0043 am. 8)
             return Ok(false);
         }
         let si = self.local(self.shard_of(cid))?;
@@ -4309,8 +4364,9 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// `false` = reads submitted, retry after [`Store::take_wake`].
     pub fn warm_rm(&mut self, cid: &CollT, oid: &Ghobject) -> Result<bool> {
         if self.parked_on(cid, Some(oid))? {
-            // the parked txn's submit wakes (`take_wake`); a probe never latches `blocked` (a later run would read
-            // it as its own refusal and wait for a wake that never comes, adr 0043 am. 8)
+            // the parked entry's removal wakes its named fence token (`take_wake_set`, adr 0082 am. 5); a probe
+            // never latches `blocked` (a later run would read it as its own refusal and wait for a wake that never
+            // comes, adr 0043 am. 8)
             return Ok(false);
         }
         let si = self.local(self.shard_of(cid))?;
@@ -4321,8 +4377,9 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// [`Store::take_wake`].
     pub fn warm_omap(&mut self, cid: &CollT, oid: &Ghobject, keys: &[&[u8]]) -> Result<bool> {
         if self.parked_on(cid, Some(oid))? {
-            // the parked txn's submit wakes (`take_wake`); a probe never latches `blocked` (a later run would read
-            // it as its own refusal and wait for a wake that never comes, adr 0043 am. 8)
+            // the parked entry's removal wakes its named fence token (`take_wake_set`, adr 0082 am. 5); a probe
+            // never latches `blocked` (a later run would read it as its own refusal and wait for a wake that never
+            // comes, adr 0043 am. 8)
             return Ok(false);
         }
         let si = self.local(self.shard_of(cid))?;
@@ -4334,8 +4391,9 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     /// The real [`Store::read`] then finds the data without waiting on the device (ADR 0043).
     pub fn warm_data(&mut self, cid: &CollT, oid: &Ghobject, off: u64, len: u64) -> Result<bool> {
         if self.parked_on(cid, Some(oid))? {
-            // the parked txn's submit wakes (`take_wake`); a probe never latches `blocked` (a later run would read
-            // it as its own refusal and wait for a wake that never comes, adr 0043 am. 8)
+            // the parked entry's removal wakes its named fence token (`take_wake_set`, adr 0082 am. 5); a probe
+            // never latches `blocked` (a later run would read it as its own refusal and wait for a wake that never
+            // comes, adr 0043 am. 8)
             return Ok(false);
         }
         let si = self.local(self.shard_of(cid))?;
@@ -4352,8 +4410,9 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         len: u64,
     ) -> Result<bool> {
         if self.parked_on(cid, Some(oid))? {
-            // the parked txn's submit wakes (`take_wake`); a probe never latches `blocked` (a later run would read
-            // it as its own refusal and wait for a wake that never comes, adr 0043 am. 8)
+            // the parked entry's removal wakes its named fence token (`take_wake_set`, adr 0082 am. 5); a probe
+            // never latches `blocked` (a later run would read it as its own refusal and wait for a wake that never
+            // comes, adr 0043 am. 8)
             return Ok(false);
         }
         let si = self.local(self.shard_of(cid))?;
@@ -4489,8 +4548,8 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         self.active.is_empty()
     }
 
-    /// A tree page load, prefetch run or other store progress finished since the last call (ops parked on
-    /// [`Store::warm`] may run).
+    /// A tree page load, prefetch run, parked FIFO fence or other store progress finished since the last call (ops
+    /// parked on [`Store::warm`] may run); a CPU-slice preparation yield is not such a wake ([`Store::take_prep_yield`]).
     pub fn take_wake(&mut self) -> bool {
         let t = !self.wtoks.is_empty();
         self.wtoks.clear();
@@ -4498,14 +4557,24 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
     }
 
     /// [`Store::take_wake`] with the specific part: `out` gets the tokens of the page loads and prefetch runs that
-    /// completed (wake only the probes that logged them, see [`Store::cause_take`]); `true` in `all` = something else
-    /// changed or the token set overflowed: wake every probe. Returns whether anything woke.
+    /// completed and the fences of collections whose parked FIFO entries were removed (wake only the probes that
+    /// logged them, see [`Store::cause_take`]); `true` in `all` = something else changed or the token set overflowed:
+    /// wake every probe. Returns whether anything woke. A CPU-slice preparation yield is not here (adr 0082 am. 5):
+    /// it emits no wake (no removal, no visibility change; a re-name keeps earlier waiters held by the entry's
+    /// aliases); it schedules re-poll via [`Store::take_prep_yield`].
     pub fn take_wake_set(&mut self, out: &mut crate::toks::Toks<32>, all: &mut bool) -> bool {
         let t = !self.wtoks.is_empty();
         out.merge(&self.wtoks);
         *all |= std::mem::take(&mut self.woke) || self.wtoks.overflowed();
         self.wtoks.clear();
         t || *all
+    }
+
+    /// A queue head ended its preparation CPU slice and re-queued since the last call (adr 0093): the driver must
+    /// poll again soon (the head stays retryable), but no FIFO removal or terminal visibility event happened and
+    /// nothing is ready to run: this is re-poll scheduling, not a store wake (adr 0082 am. 5).
+    pub fn take_prep_yield(&mut self) -> bool {
+        std::mem::take(&mut self.prep_yield)
     }
 
     /// Start collecting what the next probe (`warm*`, a refused read run) waits on.
@@ -4515,7 +4584,8 @@ impl<D: BlockDev, C: Clock> Store<D, C> {
         }
     }
 
-    /// What the probes since [`Store::cause_begin`] waited on: tree pages missed and prefetch runs in flight.
+    /// What the probes since [`Store::cause_begin`] waited on: tree pages missed, prefetch runs in flight and parked
+    /// collection fences (adr 0082 am. 5).
     /// Empty or overflowed = unknown (the caller must wake the probe on every wake).
     pub fn cause_take(&self, out: &mut crate::toks::Toks<8>) {
         for s in &self.shards {

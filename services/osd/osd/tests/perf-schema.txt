@@ -337,6 +337,7 @@ flashstore_store_0 pre_rx_refused 10 counter integer 5 none -
 flashstore_store_0 pre_rx_written 10 counter integer 5 none -
 flashstore_store_0 pre_skipped 10 counter integer 5 none -
 flashstore_store_0 pre_writes 10 counter integer 5 none -
+flashstore_store_0 prep_yields 10 counter integer 5 none -
 flashstore_store_0 recompact_chunks 10 counter integer 5 none -
 flashstore_store_0 recompact_freed_blocks 10 counter integer 5 none -
 flashstore_store_0 recompact_gate_client 10 counter integer 5 none -
@@ -781,6 +782,7 @@ flashstore_store_1 pre_rx_refused 10 counter integer 5 none -
 flashstore_store_1 pre_rx_written 10 counter integer 5 none -
 flashstore_store_1 pre_skipped 10 counter integer 5 none -
 flashstore_store_1 pre_writes 10 counter integer 5 none -
+flashstore_store_1 prep_yields 10 counter integer 5 none -
 flashstore_store_1 recompact_chunks 10 counter integer 5 none -
 flashstore_store_1 recompact_freed_blocks 10 counter integer 5 none -
 flashstore_store_1 recompact_gate_client 10 counter integer 5 none -

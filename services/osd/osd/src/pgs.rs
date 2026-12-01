@@ -3317,7 +3317,7 @@ impl<B: Backend> Osd<B> {
         }
     }
 
-    fn poll_store_inner(&mut self, now: Duration) -> bool {
+    pub(crate) fn poll_store_inner(&mut self, now: Duration) -> bool {
         let _s = wprof::span(wprof::S::Poll);
         self.pg.share.next_iteration();
         #[cfg(feature = "lab")]
@@ -3362,10 +3362,13 @@ impl<B: Backend> Osd<B> {
         self.pool_forward();
         // a tree page load finished: ops parked at a PG gate (cold object) may run (adr 0021 am. 8)
         let woke = self.pg.store.take_wake_set(&mut self.pg.wake);
+        // a queue head ended its preparation CPU slice and re-queued (adr 0093): keep the core polling promptly,
+        // but it woke no probe (adr 0082 am. 5): no repops, no PG wake-set pass, no pg_post
+        let yielded = self.pg.store.take_prep_yield();
         // listing continuations deferred by the core share (adr 0522) run in this iteration: no store wake names them
         let deferred = std::mem::take(&mut self.pg.share.pending);
         if done.is_empty() && !woke && !deferred {
-            return removing;
+            return removing | yielded;
         }
         self.set_now(now);
         let t = self.pg_mono();
